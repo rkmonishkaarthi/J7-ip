@@ -1,0 +1,72 @@
+name: Build J7 Camera
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: npm ci
+        working-directory: web
+      - run: npm test && npm run build
+        working-directory: web
+      - name: Test Firebase rules in emulator
+        run: npx --yes firebase-tools@13.35.1 emulators:exec --project demo-j7-camera --only database "node web/integration/rules.mjs"
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Configure SDK and Firebase
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+          DEBUG_KEYSTORE_B64: ${{ secrets.ANDROID_DEBUG_KEYSTORE_B64 }}
+        run: |
+          test -n "$GOOGLE_SERVICES_JSON" || { echo "Set GOOGLE_SERVICES_JSON in repository Actions secrets"; exit 1; }
+          printf '%s' "$GOOGLE_SERVICES_JSON" > android/app/google-services.json
+          python3 - <<'PY'
+          import json
+          j=json.load(open('android/app/google-services.json'))
+          assert j['project_info'].get('firebase_url'), 'Create Realtime Database first, then download Android config again'
+          assert any(c['client_info']['android_client_info']['package_name']=='com.monish.ipcamera' for c in j['client']), 'Wrong Android package name'
+          PY
+          sdkmanager "platforms;android-34" "build-tools;34.0.0"
+          if [ -n "$DEBUG_KEYSTORE_B64" ]; then
+            mkdir -p ~/.android
+            printf '%s' "$DEBUG_KEYSTORE_B64" | base64 --decode > ~/.android/debug.keystore
+            chmod 600 ~/.android/debug.keystore
+          fi
+      - name: Build APK
+        run: gradle -p android :app:assembleDebug --stacktrace
+      - name: Check package and native libraries
+        run: |
+          APK=android/app/build/outputs/apk/debug/app-debug.apk
+          "$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging "$APK" | tee /tmp/apk-info
+          grep -q "sdkVersion:'23'" /tmp/apk-info
+          unzip -l "$APK" | grep 'lib/armeabi-v7a/libjingle_peerconnection_so.so'
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify "$APK"
+          cp "$APK" J7-Camera.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: J7-Camera-APK
+          path: J7-Camera.apk
+          retention-days: 7

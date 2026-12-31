@@ -1,0 +1,14 @@
+.gradle/
+**/build/
+**/local.properties
+**/google-services.json
+**/node_modules/
+**/dist/
+**/.env
+**/.env.local
+*.jks
+*.apk
+
+# Firebase emulator output
+*-debug.log
+.firebase/

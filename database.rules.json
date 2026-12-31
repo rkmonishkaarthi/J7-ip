@@ -1,0 +1,68 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "owners": {
+      "$uid": {
+        ".read": "auth != null && auth.uid === $uid",
+        ".write": "auth != null && auth.uid === $uid",
+        "camera": {
+          "presence": {
+            ".validate": "newData.hasChildren(['online','updatedAt'])",
+            "online": {".validate": "newData.isBoolean()"},
+            "updatedAt": {".validate": "newData.isNumber()"},
+            "model": {".validate": "newData.isString() && newData.val().length <= 100"},
+            "$other": {".validate": false}
+          },
+          "turn": {
+            ".validate": "newData.hasChildren(['url','username','credential'])",
+            "url": {".validate": "newData.isString() && newData.val().length <= 500 && (newData.val().beginsWith('turn:') || newData.val().beginsWith('turns:'))"},
+            "username": {".validate": "newData.isString() && newData.val().length <= 500"},
+            "credential": {".validate": "newData.isString() && newData.val().length <= 1000"},
+            "$other": {".validate": false}
+          },
+          "sessions": {
+            "$session": {
+              ".validate": "newData.hasChildren(['offer','heartbeat'])",
+              "heartbeat": {".validate": "newData.isNumber() && newData.val() <= now + 60000"},
+              "offer": {
+                ".validate": "newData.hasChildren(['type','sdp'])",
+                "type": {".validate": "newData.val() === 'offer'"},
+                "sdp": {".validate": "newData.isString() && newData.val().length <= 100000"},
+                "$other": {".validate": false}
+              },
+              "answer": {
+                ".validate": "newData.hasChildren(['type','sdp'])",
+                "type": {".validate": "newData.val() === 'answer'"},
+                "sdp": {".validate": "newData.isString() && newData.val().length <= 100000"},
+                "$other": {".validate": false}
+              },
+              "status": {".validate": "newData.isString() && newData.val().length <= 500"},
+              "viewerIce": {
+                "$candidate": {
+                  ".validate": "newData.hasChildren(['candidate','sdpMid','sdpMLineIndex'])",
+                  "candidate": {".validate": "newData.isString() && newData.val().length <= 4096"},
+                  "sdpMid": {".validate": "newData.isString() && newData.val().length <= 100"},
+                  "sdpMLineIndex": {".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 20"},
+                  "$other": {".validate": false}
+                }
+              },
+              "cameraIce": {
+                "$candidate": {
+                  ".validate": "newData.hasChildren(['candidate','sdpMid','sdpMLineIndex'])",
+                  "candidate": {".validate": "newData.isString() && newData.val().length <= 4096"},
+                  "sdpMid": {".validate": "newData.isString() && newData.val().length <= 100"},
+                  "sdpMLineIndex": {".validate": "newData.isNumber() && newData.val() >= 0 && newData.val() <= 20"},
+                  "$other": {".validate": false}
+                }
+              },
+              "$other": {".validate": false}
+            }
+          },
+          "$other": {".validate": false}
+        },
+        "$other": {".validate": false}
+      }
+    }
+  }
+}
