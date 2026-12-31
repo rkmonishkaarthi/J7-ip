@@ -15,6 +15,8 @@ class CameraService : Service() {
     companion object {
         @Volatile var running = false
         @Volatile var message = "Camera disabled"
+        @Volatile var recordStatus = "Recording off"
+        @Volatile var telegramStatus = "Telegram alerts off"
         private const val CHANNEL = "camera"
         private const val TIMEOUT = 45_000L
     }
@@ -37,6 +39,11 @@ class CameraService : Service() {
     private var front = false
     private var audioEnabled = false
     private var motionEnabled = false
+    private lateinit var store: RecordingStore
+    private var recordMode = 0
+    private var sd = false
+    private var limit = 1024L * 1024 * 1024
+    private var telegram: TelegramAlerts? = null
     private var camera: Capture? = null
     private var switching = false
     private var owner = ""
@@ -55,8 +62,19 @@ class CameraService : Service() {
         quality = intent?.getIntExtra("quality", 0) ?: 0
         front = intent?.getBooleanExtra("front", false) ?: false
         audioEnabled = intent?.getBooleanExtra("audio", false) == true && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        motionEnabled = intent?.getBooleanExtra("motion", false) == true
+        recordMode = (intent?.getIntExtra("recordMode",0) ?: 0).coerceIn(0,2)
+        sd = intent?.getBooleanExtra("sd",false) == true
+        limit = (intent?.getLongExtra("limit",1024L*1024*1024) ?: 1024L*1024*1024).coerceIn(256L*1024*1024,4096L*1024*1024)
+        val prefs = getSharedPreferences("camera-settings-$uid", MODE_PRIVATE)
+        val token = prefs.getString("token","") ?: ""
+        val chat = prefs.getString("chat","") ?: ""
+        val alertEnabled = prefs.getBoolean("telegram",false) && TelegramAlerts.tokenValid(token) && TelegramAlerts.chatValid(chat)
+        motionEnabled = intent?.getBooleanExtra("motion", false) == true || recordMode == 2 || alertEnabled
+        recordStatus = if (recordMode == 0) "Recording off" else "Recording armed"
+        telegramStatus = if (alertEnabled) "Telegram alerts armed" else "Telegram alerts off"
         try {
+            store = RecordingStore(this, uid)
+            if (alertEnabled) telegram = TelegramAlerts(token,chat,(intent?.getIntExtra("cooldown",60) ?: 60).coerceIn(30,300)) { telegramStatus = it }
             val notification = notification("Waiting for a private viewer")
             if (Build.VERSION.SDK_INT >= 29) {
                 val type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or (if (audioEnabled && Build.VERSION.SDK_INT >= 30) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0)
@@ -72,7 +90,7 @@ class CameraService : Service() {
                 .setVideoDecoderFactory(DefaultVideoDecoderFactory(ctx))
                 .createPeerConnectionFactory()
             wireDatabase()
-            if (motionEnabled) ensureCamera()
+            if (motionEnabled || recordMode != 0) ensureCamera()
             authListener = FirebaseAuth.AuthStateListener { if (it.currentUser?.uid != owner) main.post { stopSelf() } }
             auth.addAuthStateListener(authListener!!)
             main.post(tick)
@@ -90,7 +108,7 @@ class CameraService : Service() {
         val stop = PendingIntent.getService(this, 1, Intent(this, CameraService::class.java).setAction("STOP"), flags)
         val open = PendingIntent.getActivity(this, 2, Intent(this, MainActivity::class.java), flags)
         val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CHANNEL) else Notification.Builder(this)
-        return b.setSmallIcon(android.R.drawable.ic_menu_camera).setContentTitle(if (motionEnabled) "J7 IP Camera · Motion armed" else "J7 IP Camera")
+        return b.setSmallIcon(android.R.drawable.ic_menu_camera).setContentTitle(if (recordMode != 0) "J7 IP Camera · Recording armed" else if (motionEnabled) "J7 IP Camera · Motion armed" else "J7 IP Camera")
             .setContentText(if (active?.audioTrack != null) "$body · Two-way audio" else body).setContentIntent(open).setOngoing(true)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Disable", stop).build()
     }
@@ -124,7 +142,7 @@ class CameraService : Service() {
         override fun onDataChange(s: DataSnapshot) = fn(s)
         override fun onCancelled(e: DatabaseError) { show("Database error: ${e.message}") }
     }
-    private fun publish() { if (::presence.isInitialized && online) presence.setValue(mapOf("online" to true, "updatedAt" to ServerValue.TIMESTAMP, "model" to Build.MODEL, "facing" to (if (front) "front" else "rear"), "audioEnabled" to audioEnabled, "motionEnabled" to motionEnabled, "version" to 2L)) }
+    private fun publish() { if (::presence.isInitialized && online) presence.setValue(mapOf("online" to true, "updatedAt" to ServerValue.TIMESTAMP, "model" to Build.MODEL, "facing" to (if (front) "front" else "rear"), "audioEnabled" to audioEnabled, "motionEnabled" to motionEnabled, "version" to 3L)) }
     private val tick = object : Runnable {
         override fun run() {
             if (!running) return
@@ -141,7 +159,7 @@ class CameraService : Service() {
         if (a?.id == id) {
             if (hb != a.heartbeat) { a.heartbeat = hb; a.lastSeen = SystemClock.elapsedRealtime() }
             val request = s.child("switchRequest").getValue(String::class.java)
-            if (!request.isNullOrBlank() && request != a.lastSwitch && a.remoteReady && camera != null && !switching) {
+            if (!request.isNullOrBlank() && request != a.lastSwitch && a.remoteReady && !a.playbackOnly && camera != null && !switching) {
                 a.lastSwitch = request
                 switchCamera(a, request)
             }
@@ -166,6 +184,8 @@ class CameraService : Service() {
     private class Call(val id: String, val ref: DatabaseReference, var heartbeat: Long) {
         var lastSeen = SystemClock.elapsedRealtime()
         var pc: PeerConnection? = null
+        var playbackOnly = false
+        var recordingChannel: RecordingChannel? = null
         var lastSwitch: String? = null
         var audioTrack: AudioTrack? = null
         var audioSource: AudioSource? = null
@@ -177,6 +197,8 @@ class CameraService : Service() {
     }
     private fun startCall(c: Call, offer: String, turn: DataSnapshot) {
         val f = factory ?: error("WebRTC not initialized")
+        val hasVideo = offer.lineSequence().any { it.startsWith("m=video ") && !it.startsWith("m=video 0 ") }
+        c.playbackOnly = !hasVideo
         val ice = mutableListOf(PeerConnection.IceServer.builder("stun:stun.l.google.com:19302").createIceServer())
         val url = turn.child("url").getValue(String::class.java)
         if (!url.isNullOrBlank() && (url.startsWith("turn:") || url.startsWith("turns:"))) {
@@ -189,7 +211,7 @@ class CameraService : Service() {
             override fun onIceConnectionChange(state: PeerConnection.IceConnectionState) { main.post {
                 if (active !== c) return@post
                 when (state) {
-                    PeerConnection.IceConnectionState.CONNECTED, PeerConnection.IceConnectionState.COMPLETED -> { c.ref.child("status").setValue("Streaming"); show("Streaming to owner") }
+                    PeerConnection.IceConnectionState.CONNECTED, PeerConnection.IceConnectionState.COMPLETED -> { c.ref.child("status").setValue("Streaming"); show(if (c.playbackOnly) "Playback connected to owner" else "Streaming to owner") }
                     PeerConnection.IceConnectionState.FAILED -> closeCall(c, "Connection failed — try TURN and reconnect")
                     else -> {}
                 }
@@ -202,15 +224,18 @@ class CameraService : Service() {
             override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>) {}
             override fun onAddStream(stream: MediaStream) {}
             override fun onRemoveStream(stream: MediaStream) {}
-            override fun onDataChannel(channel: DataChannel) {}
+            override fun onDataChannel(channel: DataChannel) { main.post {
+                if (active === c && channel.label() == "j7-recordings" && c.recordingChannel == null) {
+                    try { c.recordingChannel = RecordingChannel(channel, store) } catch (_: Exception) { try { channel.dispose() } catch (_: Exception) {} }
+                } else { try { channel.close(); channel.dispose() } catch (_: Exception) {} }
+            } }
             override fun onRenegotiationNeeded() {}
             override fun onAddTrack(receiver: RtpReceiver, streams: Array<out MediaStream>) {}
         }) ?: error("Could not create connection")
         c.pc = pc
-        val capture = ensureCamera()
-        pc.addTrack(capture.track, listOf("camera-stream"))
+        if (hasVideo) { val capture = ensureCamera(); pc.addTrack(capture.track, listOf("camera-stream")) }
         val hasAudioOffer = offer.lineSequence().any { it.startsWith("m=audio ") && !it.startsWith("m=audio 0 ") }
-        val useAudio = audioEnabled && hasAudioOffer
+        val useAudio = hasVideo && audioEnabled && hasAudioOffer
         pc.setAudioRecording(useAudio)
         pc.setAudioPlayout(useAudio)
         if (useAudio) {
@@ -254,6 +279,7 @@ class CameraService : Service() {
         var source: VideoSource? = null
         var texture: SurfaceTextureHelper? = null
         var detector: MotionDetector? = null
+        var recorder: ClipRecorder? = null
         lateinit var track: VideoTrack
     }
 
@@ -282,11 +308,26 @@ class CameraService : Service() {
             cam.source = source
             capture.initialize(texture, this, source.capturerObserver)
             cam.track = f.createVideoTrack("camera-video", source)
+            if (recordMode != 0) {
+                try {
+                    val directory = store.destination(sd)
+                    store.removeAbandonedParts(directory)
+                    val recorder = ClipRecorder(store,directory,limit,recordMode==1) { status -> main.post { if (camera === cam && running) recordStatus = status } }
+                    cam.recorder = recorder
+                    cam.track.addSink(recorder)
+                    recordStatus = if (recordMode==2) "Waiting for motion to record" else "Continuous recording armed"
+                } catch (_: Exception) {
+                    recordStatus = "Recording storage unavailable — check SD card or free space"
+                }
+            }
             if (motionEnabled) {
                 val detector = MotionDetector { score ->
                     main.post {
-                        if (camera === cam && running && online && motionEnabled && !switching) {
-                            root.child("motion").setValue(mapOf("lastAt" to ServerValue.TIMESTAMP, "score" to score, "facing" to (if (front) "front" else "rear")))
+                        if (camera === cam && running && motionEnabled && !switching) {
+                            cam.recorder?.trigger()
+                            val facing = if (front) "front" else "rear"
+                            telegram?.motion(facing,score)
+                            if (online) root.child("motion").setValue(mapOf("lastAt" to ServerValue.TIMESTAMP, "score" to score, "facing" to facing))
                         }
                     }
                 }
@@ -308,6 +349,8 @@ class CameraService : Service() {
         if (camera !== cam) return
         // A failed idle camera must not keep reporting detection as armed.
         motionEnabled = false
+        recordStatus = "Recording stopped: camera error"
+        recordMode = 0
         active?.let { closeCall(it, reason) }
         releaseCamera()
         publish()
@@ -318,6 +361,7 @@ class CameraService : Service() {
         val cam = camera ?: return
         val capture = cam.capturer ?: return
         switching = true
+        cam.recorder?.rotate()
         cam.detector?.reset()
         fun finish(success: Boolean, result: String) {
             if (camera !== cam) return
@@ -340,6 +384,7 @@ class CameraService : Service() {
         val cam = camera ?: return
         camera = null
         switching = false
+        try { cam.recorder?.let { cam.track.removeSink(it); it.stop() } } catch (_: Exception) {}
         try { cam.detector?.let { cam.track.removeSink(it) } } catch (_: Exception) {}
         try { cam.capturer?.stopCapture() } catch (_: Exception) {}
         try { cam.capturer?.dispose() } catch (_: Exception) {}
@@ -359,6 +404,7 @@ class CameraService : Service() {
         active = null
         if (reason != null) c.ref.child("status").setValue(reason)
         c.listener?.let { c.ref.child("viewerIce").removeEventListener(it) }
+        try { c.recordingChannel?.close() } catch (_: Exception) {}
         try { c.pc?.setAudioRecording(false); c.pc?.setAudioPlayout(false) } catch (_: Exception) {}
         try { c.pc?.dispose() } catch (_: Exception) {}
         try { c.audioTrack?.dispose() } catch (_: Exception) {}
@@ -368,7 +414,7 @@ class CameraService : Service() {
             c.oldSpeaker?.let { manager.isSpeakerphoneOn = it }
             c.oldAudioMode?.let { manager.mode = it }
         } catch (_: Exception) {}
-        if (!motionEnabled || !running) releaseCamera()
+        if ((!motionEnabled && recordMode == 0) || !running) releaseCamera()
         if (running) show(if (online) "Ready — waiting for viewer" else "Network disconnected — reconnecting")
     }
     override fun onDestroy() {
@@ -376,6 +422,9 @@ class CameraService : Service() {
         main.removeCallbacksAndMessages(null)
         active?.let { closeCall(it, "Camera disabled") }
         releaseCamera()
+        telegram?.close(); telegram = null
+        recordStatus = "Recording stopped"
+        telegramStatus = "Telegram alerts off"
         authListener?.let { auth.removeAuthStateListener(it) }
         if (::sessions.isInitialized) sessionListener?.let { sessions.removeEventListener(it) }
         if (::connected.isInitialized) connectionListener?.let { connected.removeEventListener(it) }

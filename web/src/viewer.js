@@ -1,27 +1,28 @@
 import {ref, child, push, set, get, onValue, onChildAdded, onDisconnect, remove, serverTimestamp} from 'firebase/database'
+import {RecordingClient} from './recordings.js'
 import {ownerPath, iceServers, icePayload, HEARTBEAT_MS, statusIsFailure} from './protocol.js'
 
 // One isolated session per viewing attempt; no recording or media upload to Firebase.
 export class Viewer {
-  constructor(db, uid, callbacks, audioEnabled = false) {
+  constructor(db, uid, callbacks, audioEnabled = false, playbackOnly = false) {
     this.db=db; this.root=ref(db,ownerPath(uid)); this.cb=callbacks
     this.closed=false; this.pc=null; this.session=null; this.ready=false
     this.pendingLocal=[]; this.pendingRemote=[]; this.unsubs=[]
     this.answerApplied=false; this.remoteReady=false
-    this.audioEnabled=audioEnabled; this.audioSender=null; this.mic=null; this.remoteStream=null; this.switchPending=null; this.talkGeneration=0
+    this.playbackOnly=playbackOnly;this.recordings=null;this.audioEnabled=audioEnabled; this.audioSender=null; this.mic=null; this.remoteStream=null; this.switchPending=null; this.talkGeneration=0
   }
   async start() {
     try {
       const turn=await get(child(this.root,'turn'))
       if(this.closed)return
       const pc=this.pc=new RTCPeerConnection({iceServers:iceServers(turn.val())})
-      pc.addTransceiver('video',{direction:'recvonly'})
-      if(this.audioEnabled)this.audioSender=pc.addTransceiver('audio',{direction:'sendrecv'}).sender
+      if(this.playbackOnly){this.recordings=new RecordingClient(pc.createDataChannel('j7-recordings',{ordered:true}),ready=>{this.cb.recordsReady?.(ready)})}
+      else {pc.addTransceiver('video',{direction:'recvonly'});if(this.audioEnabled)this.audioSender=pc.addTransceiver('audio',{direction:'sendrecv'}).sender}
       this.remoteStream=new MediaStream()
       pc.ontrack=e=>{if(!this.closed){if(!this.remoteStream.getTracks().some(t=>t.id===e.track.id))this.remoteStream.addTrack(e.track);this.cb.stream(this.remoteStream)}}
       pc.onconnectionstatechange=()=>{
         if(this.closed)return
-        if(pc.connectionState==='connected'){clearTimeout(this.connectTimer);clearTimeout(this.reconnectTimer);this.cb.status('Live');this.cb.live(true)}
+        if(pc.connectionState==='connected'){clearTimeout(this.connectTimer);clearTimeout(this.reconnectTimer);this.cb.status(this.playbackOnly?'Playback connected':'Live');this.cb.live(true)}
         if(pc.connectionState==='disconnected'){this.stopTalk();this.cb.live(false);this.cb.status('Reconnecting…');clearTimeout(this.reconnectTimer);this.reconnectTimer=setTimeout(()=>this.fail('Video disconnected. Start a new session.'),20000)}
         if(pc.connectionState==='failed'||pc.connectionState==='closed')this.fail('Video connection failed. Try again or configure TURN.')
       }
@@ -112,7 +113,7 @@ export class Viewer {
   fail(reason){if(this.closed)return;this.cb.status(reason);this.stop()}
   stop(){
     if(this.closed)return
-    this.closed=true;this.stopTalk();if(this.switchPending){clearTimeout(this.switchPending.timer);this.switchPending=null};clearInterval(this.heartbeat);clearTimeout(this.connectTimer);clearTimeout(this.reconnectTimer)
+    this.closed=true;this.recordings?.close();this.stopTalk();if(this.switchPending){clearTimeout(this.switchPending.timer);this.switchPending=null};clearInterval(this.heartbeat);clearTimeout(this.connectTimer);clearTimeout(this.reconnectTimer)
     for(const u of this.unsubs)u()
     if(this.pc){this.pc.ontrack=null;this.pc.onicecandidate=null;this.pc.onconnectionstatechange=null;this.pc.close()}
     if(this.session)remove(this.session).then(()=>this.disconnect?.cancel()).catch(()=>{})
