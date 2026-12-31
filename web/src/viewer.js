@@ -3,11 +3,12 @@ import {ownerPath, iceServers, icePayload, HEARTBEAT_MS, statusIsFailure} from '
 
 // One isolated session per viewing attempt; no recording or media upload to Firebase.
 export class Viewer {
-  constructor(db, uid, callbacks) {
+  constructor(db, uid, callbacks, audioEnabled = false) {
     this.db=db; this.root=ref(db,ownerPath(uid)); this.cb=callbacks
     this.closed=false; this.pc=null; this.session=null; this.ready=false
     this.pendingLocal=[]; this.pendingRemote=[]; this.unsubs=[]
     this.answerApplied=false; this.remoteReady=false
+    this.audioEnabled=audioEnabled; this.audioSender=null; this.mic=null; this.remoteStream=null; this.switchPending=null; this.talkGeneration=0
   }
   async start() {
     try {
@@ -15,11 +16,13 @@ export class Viewer {
       if(this.closed)return
       const pc=this.pc=new RTCPeerConnection({iceServers:iceServers(turn.val())})
       pc.addTransceiver('video',{direction:'recvonly'})
-      pc.ontrack=e=>{if(!this.closed)this.cb.stream(e.streams[0] || new MediaStream([e.track]))}
+      if(this.audioEnabled)this.audioSender=pc.addTransceiver('audio',{direction:'sendrecv'}).sender
+      this.remoteStream=new MediaStream()
+      pc.ontrack=e=>{if(!this.closed){if(!this.remoteStream.getTracks().some(t=>t.id===e.track.id))this.remoteStream.addTrack(e.track);this.cb.stream(this.remoteStream)}}
       pc.onconnectionstatechange=()=>{
         if(this.closed)return
         if(pc.connectionState==='connected'){clearTimeout(this.connectTimer);clearTimeout(this.reconnectTimer);this.cb.status('Live');this.cb.live(true)}
-        if(pc.connectionState==='disconnected'){this.cb.live(false);this.cb.status('Reconnecting…');clearTimeout(this.reconnectTimer);this.reconnectTimer=setTimeout(()=>this.fail('Video disconnected. Start a new session.'),20000)}
+        if(pc.connectionState==='disconnected'){this.stopTalk();this.cb.live(false);this.cb.status('Reconnecting…');clearTimeout(this.reconnectTimer);this.reconnectTimer=setTimeout(()=>this.fail('Video disconnected. Start a new session.'),20000)}
         if(pc.connectionState==='failed'||pc.connectionState==='closed')this.fail('Video connection failed. Try again or configure TURN.')
       }
       const session=this.session=push(child(this.root,'sessions'))
@@ -54,6 +57,10 @@ export class Viewer {
         if(this.remoteReady)pc.addIceCandidate(c).catch(()=>this.fail('Unable to apply camera ICE candidate'))
         else this.pendingRemote.push(c)
       },()=>this.fail('ICE access denied')))
+      this.unsubs.push(onValue(child(session,'switchAck'),s=>{
+        const ack=s.val(); const pending=this.switchPending
+        if(!this.closed&&pending&&ack?.id===pending.id){clearTimeout(pending.timer);this.switchPending=null;this.cb.switchResult?.(ack.ok===true,ack.message||'Camera switch finished')}
+      },()=>{if(!this.closed)this.finishSwitch(false,'Camera switch access denied')}))
       this.unsubs.push(onValue(child(session,'status'),s=>{
         if(this.closed||!s.exists())return
         const status=s.val()
@@ -67,13 +74,48 @@ export class Viewer {
       this.connectTimer=setTimeout(()=>this.fail('Connection timed out. Check phone status or configure TURN.'),35000)
     }catch(e){if(!this.closed)this.fail(e.message||'Unable to start video')}
   }
+  finishSwitch(ok,message){
+    if(this.switchPending){clearTimeout(this.switchPending.timer);this.switchPending=null}
+    this.cb.switchResult?.(ok,message)
+  }
+  async switchCamera(){
+    if(this.closed||!this.ready||this.pc?.connectionState!=='connected'){this.cb.switchResult?.(false,'Camera connection is not ready');return}
+    if(this.switchPending)return
+    const id=push(child(this.session,'switchRequest')).key
+    const timer=setTimeout(()=>this.finishSwitch(false,'Switch did not respond. Try again.'),12000)
+    this.switchPending={id,timer}
+    try{await set(child(this.session,'switchRequest'),id)}
+    catch{this.finishSwitch(false,'Switch request denied. Check updated Firebase rules.')}
+  }
+  async startTalk(){
+    if(this.closed||!this.audioSender||this.pc?.connectionState!=='connected')throw Error('Audio is not enabled on the Samsung')
+    if(!navigator.mediaDevices?.getUserMedia)throw Error('Microphone requires HTTPS and browser support')
+    const generation=++this.talkGeneration
+    const stream=await navigator.mediaDevices.getUserMedia({video:false,audio:{echoCancellation:true,noiseSuppression:true}})
+    const track=stream.getAudioTracks()[0]
+    if(!track){stream.getTracks().forEach(t=>t.stop());throw Error('No microphone detected')}
+    if(this.closed||generation!==this.talkGeneration){stream.getTracks().forEach(t=>t.stop());return false}
+    try{await this.audioSender.replaceTrack(track)}
+    catch(e){stream.getTracks().forEach(t=>t.stop());throw e}
+    if(this.closed||generation!==this.talkGeneration){stream.getTracks().forEach(t=>t.stop());return false}
+    this.mic=stream
+    track.onended=()=>{if(this.mic===stream)this.stopTalk()}
+    this.cb.talking?.(true)
+    return true
+  }
+  stopTalk(){
+    ++this.talkGeneration
+    this.mic?.getTracks().forEach(t=>{t.onended=null;t.stop()});this.mic=null
+    if(this.audioSender)this.audioSender.replaceTrack(null).catch(()=>{})
+    this.cb.talking?.(false)
+  }
   fail(reason){if(this.closed)return;this.cb.status(reason);this.stop()}
   stop(){
     if(this.closed)return
-    this.closed=true;clearInterval(this.heartbeat);clearTimeout(this.connectTimer);clearTimeout(this.reconnectTimer)
+    this.closed=true;this.stopTalk();if(this.switchPending){clearTimeout(this.switchPending.timer);this.switchPending=null};clearInterval(this.heartbeat);clearTimeout(this.connectTimer);clearTimeout(this.reconnectTimer)
     for(const u of this.unsubs)u()
     if(this.pc){this.pc.ontrack=null;this.pc.onicecandidate=null;this.pc.onconnectionstatechange=null;this.pc.close()}
     if(this.session)remove(this.session).then(()=>this.disconnect?.cancel()).catch(()=>{})
-    this.cb.live(false);this.cb.stream(null);this.cb.ended()
+    this.remoteStream?.getTracks().forEach(t=>t.stop());this.cb.live(false);this.cb.stream(null);this.cb.ended()
   }
 }
